@@ -10,6 +10,7 @@
   const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
   const API = 'https://sheets.googleapis.com/v4/spreadsheets/';
   const DEFAULT_HEADER = ['TIPO', 'LINEAS', 'DESCRIPCIÓN'];
+  const CID_RE = /^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
 
   const S = {
     cfg: LS.get('cfg', null), header: null, groups: [], snapshot: '',
@@ -80,7 +81,7 @@
       const client = google.accounts.oauth2.initTokenClient({
         client_id: S.cfg.clientId, scope: SCOPE,
         callback: r => {
-          if (r.error) return rej(new Error(r.error_description || r.error));
+          if (r.error) return rej(new Error(r.error === 'invalid_client' ? 'Client ID no válido: revísalo en Configuración' : (r.error_description || r.error)));
           S.token = r.access_token; S.tokenExp = Date.now() + (Number(r.expires_in) - 30) * 1000;
           try { sessionStorage.setItem('claves.tok', JSON.stringify({ t: S.token, exp: S.tokenExp })); } catch {}
           LS.set('consented', true);
@@ -461,11 +462,37 @@
   $('#setupForm').addEventListener('submit', e => {
     e.preventDefault();
     const f = e.target;
-    S.cfg = { sheetId: sheetIdOf(f.sheet.value), tab: f.tab.value.trim(), clientId: f.clientId.value.trim(), lockMin: Math.max(1, +f.lockMin.value || 5) };
+    const clientId = f.clientId.value.replace(/\s+/g, '');
+    if (/^GOCSPX-/i.test(clientId)) { toast('Eso es el «secreto del cliente». Pega el ID de cliente'); return f.clientId.focus(); }
+    if (!CID_RE.test(clientId)) { toast('El Client ID debe acabar en .apps.googleusercontent.com'); return f.clientId.focus(); }
+    S.cfg = { sheetId: sheetIdOf(f.sheet.value), tab: f.tab.value.trim(), clientId, lockMin: Math.max(1, +f.lockMin.value || 5) };
     LS.set('cfg', S.cfg);
     toast('Configuración guardada');
     if (S.unlocked && !S.demo) { show('app'); load().catch(err => toast(err.message)); } else lock();
   });
+  // Enlace de configuración: lleva la config en el #fragmento (no viaja al servidor)
+  $('#btnShareCfg').addEventListener('click', e => {
+    const f = $('#setupForm');
+    const c = { s: sheetIdOf(f.sheet.value), t: f.tab.value.trim(), c: f.clientId.value.replace(/\s+/g, '') };
+    if (!c.s || !CID_RE.test(c.c)) return toast('Rellena antes la hoja y el Client ID');
+    const url = location.origin + location.pathname + '#cfg=' + encodeURIComponent(btoa(JSON.stringify(c)));
+    copy(url, e.currentTarget);
+    toast('Enlace copiado: ábrelo en el otro dispositivo');
+  });
+  function importCfgFromHash() {
+    const m = location.hash.match(/#cfg=([^&]+)/);
+    if (!m) return;
+    try {
+      const c = JSON.parse(atob(decodeURIComponent(m[1])));
+      if (c.s && CID_RE.test(c.c)) {
+        S.cfg = { sheetId: c.s, tab: c.t || '', clientId: c.c, lockMin: (S.cfg && S.cfg.lockMin) || 5 };
+        LS.set('cfg', S.cfg);
+        setTimeout(() => toast('Configuración importada'), 300);
+      }
+    } catch {}
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+
   $('#btnReFinger').addEventListener('click', async () => {
     try { await bioRegister(); toast('Huella registrada'); } catch (e) { toast('No se pudo: ' + e.message); }
   });
@@ -494,6 +521,7 @@
 
   /* ================= inicio ================= */
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  importCfgFromHash();
   if (/[?&]demo\b/.test(location.search)) startDemo();
   else if (!S.cfg) openSetup();
   else setupLock();

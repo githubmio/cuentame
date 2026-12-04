@@ -36,13 +36,13 @@
     <img src="icon.svg" alt="" class="logo">
     <h1>Configurar</h1>
     <label>URL o ID de tu hoja de Google
-      <input name="sheet" required placeholder="https://docs.google.com/spreadsheets/d/…" autocomplete="off">
+      <input name="sheet" required placeholder="https://docs.google.com/spreadsheets/d/…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
     </label>
     <label>Pestaña (opcional; vacío = la primera)
-      <input name="tab" placeholder="Hoja 1" autocomplete="off">
+      <input name="tab" placeholder="(vacío)" autocomplete="off" autocorrect="off" spellcheck="false">
     </label>
     <label>OAuth Client ID (Google Cloud)
-      <input name="clientId" required placeholder="xxxx.apps.googleusercontent.com" autocomplete="off">
+      <input name="clientId" required placeholder="123456-abc….apps.googleusercontent.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
     </label>
     <label>Bloqueo automático (minutos sin uso)
       <input name="lockMin" type="number" min="1" max="120" value="5">
@@ -55,6 +55,7 @@
     <div class="row gap wrap">
       <button class="btn ghost small" type="button" id="btnReFinger">Registrar huella de nuevo</button>
       <button class="btn ghost small" type="button" id="btnLogout">Cerrar sesión de Google</button>
+      <button class="btn ghost small" type="button" id="btnShareCfg">Copiar enlace para otro dispositivo</button>
     </div>
     <p class="muted small">La configuración se guarda solo en este dispositivo. Mira el README para crear el Client ID.</p>
   </form>
