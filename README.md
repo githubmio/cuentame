@@ -34,6 +34,10 @@ La puedes editar directamente en Google Sheets cuando quieras, también con la a
 - Si borras desde la app un grupo que entretanto se modificó en la hoja, no se borra a ciegas. Si el grupo que editas ya no existe, se añade como nuevo para no perder nada.
 - **Límite conocido:** no hay bloqueo de escritura en Google Sheets. Si alguien edita la hoja justo en el segundo entre la lectura y la escritura de la app, esa edición puede perderse. Drive guarda el historial de versiones.
 
+### Cómo saber si está sincronizada
+- Abajo a la izquierda siempre hay un indicador: verde **«Sincronizado HH:MM»**, ámbar «Sincronizando…» o «N cambios pendientes», gris «Sin conexión», rojo si hay que reconectar o hubo un error. Tócalo para sincronizar en ese momento.
+- En **Configuración** aparece «Tus datos están en Datos app Cuentame / cuentame ↗», un enlace que abre la hoja en Drive, junto con la fecha de la última sincronización y la **versión** de la app. La versión también aparece en la pantalla de bloqueo.
+
 ## Cuenta de Google recordada
 - La app guarda tu correo y se lo pasa a Google (`login_hint`), así que no vuelve a preguntarte qué cuenta usar.
 - El permiso dura 1 hora y se guarda en el dispositivo: si reabres la app dentro de esa hora, no se pide nada.
@@ -67,3 +71,6 @@ Para probar en local: `python3 -m http.server 8000` y abre `http://localhost:800
 - **No compartas la hoja ni la carpeta con «cualquiera con el enlace»**.
 - Los datos van **sin cifrar** en tu Drive, a propósito: si la app desaparece, tus contraseñas siguen ahí, legibles en la hoja. Drive guarda además el historial de versiones.
 - La **copia local** para usar sin conexión (activada por defecto) y la cola de cambios pendientes también se guardan sin cifrar en el almacenamiento del navegador del dispositivo. La copia local se puede desactivar en Configuración. La cola se guarda siempre, para no perder cambios.
+
+## Actualizar la app
+Sube los ficheros nuevos al hosting. Comprueba la versión en la pantalla de bloqueo o en Configuración. Si sigues viendo la anterior, cierra la app del todo y vuelve a abrirla (en el navegador del PC, Ctrl+Shift+R). Los ficheros se piden con `?v=N` y el service worker revalida siempre con la red, así que no se quedan versiones viejas en caché.

@@ -89,7 +89,9 @@ body.private .card.reveal .ln .txt{filter:none}
 .fab .ico{width:26px;height:26px}
 .status{position:fixed;left:16px;bottom:calc(16px + env(safe-area-inset-bottom));font-size:12px;color:var(--mut);background:var(--card);border:1px solid var(--line);
   border-radius:999px;padding:6px 12px;opacity:0;transition:opacity .2s;pointer-events:none}
-.status.show{opacity:1}
+.status.show{opacity:1;pointer-events:auto;cursor:pointer}
+.status::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px;background:var(--mut)}
+.status.ok::before{background:var(--ok)} .status.busy::before{background:#f5b94a} .status.warn::before{background:var(--danger)}
 .status.warn{pointer-events:auto;cursor:pointer;color:var(--danger);border-color:var(--danger)}
 .toast{position:fixed;left:50%;top:calc(18px + env(safe-area-inset-top));transform:translate(-50%,-30px);opacity:0;transition:.22s;
   background:var(--tx);color:var(--bg);padding:10px 16px;border-radius:12px;font-weight:600;z-index:100;pointer-events:none;box-shadow:var(--sh)}
@@ -147,3 +149,7 @@ dialog::backdrop{background:rgba(5,7,20,.6);backdrop-filter:blur(3px)}
 .status.off{color:var(--mut);border-style:dashed}
 label.check{flex-direction:row;align-items:center;gap:8px;color:var(--tx);font-size:13.5px}
 label.check input{width:auto;accent-color:var(--acc)}
+
+.where{display:flex;flex-direction:column;gap:4px;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.where a{color:var(--acc);font-weight:600;text-decoration:none;overflow-wrap:anywhere}
+.ver{text-align:center;opacity:.7;margin:0}

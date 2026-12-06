@@ -21,6 +21,8 @@
   const CID_RE = /^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
   const DEF_CFG = { clientId: '', folderName: 'Datos app Cuentame', fileName: 'cuentame', lockMin: 5, offline: true };
   const POLL_MS = 25000;
+  const APP_VERSION = '3.0';
+  document.querySelectorAll('.appver').forEach(e => (e.textContent = APP_VERSION));
 
   // configuración (migra la de versiones anteriores, que guardaban sheetId)
   function loadCfg() {
@@ -33,7 +35,7 @@
     cfg: loadCfg(), header: null, groups: [], base: [], lastFp: '',
     queue: LS.get('queue', []), fileId: LS.get('fileId', null),
     tipo: null, q: '', unlocked: false, demo: false, token: null, tokenExp: 0,
-    syncing: false, needAuth: false, err: null, fails: 0, lastAct: Date.now(), hiddenAt: 0,
+    syncing: false, lastSync: 0, needAuth: false, err: null, fails: 0, lastAct: Date.now(), hiddenAt: 0,
   };
   const saveCfg = () => LS.set('cfg', S.cfg);
 
@@ -49,19 +51,24 @@
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
   /* Indicador de sincronización (abajo a la izquierda) */
+  const hhmm = t => new Date(t).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
   function updateStatus() {
     const el = $('#status'); let msg = '', cls = '';
-    const n = S.queue.length;
-    if (S.demo) msg = '';
-    else if (!navigator.onLine) { msg = 'Sin conexión' + (n ? ` · ${plural(n, 'cambio')} pendiente${n === 1 ? '' : 's'}` : ' · usando copia local'); cls = 'off'; }
+    const n = S.queue.length, pend = `${plural(n, 'cambio')} pendiente${n === 1 ? '' : 's'}`;
+    if (!S.unlocked) msg = '';
+    else if (S.demo) { msg = 'Demo · sin guardar'; cls = 'off'; }
+    else if (!navigator.onLine) { msg = 'Sin conexión' + (n ? ' · ' + pend : ' · copia local'); cls = 'off'; }
     else if (S.needAuth) { msg = 'Toca para reconectar con Google'; cls = 'warn'; }
-    else if (S.err) { msg = '⚠ ' + S.err + ' · reintentar'; cls = 'warn'; }
-    else if (S.syncing) msg = 'Sincronizando…';
-    else if (n) msg = `${plural(n, 'cambio')} pendiente${n === 1 ? '' : 's'}`;
+    else if (S.err) { msg = S.err + ' · toca para reintentar'; cls = 'warn'; }
+    else if (S.syncing) { msg = 'Sincronizando…'; cls = 'busy'; }
+    else if (n) { msg = pend; cls = 'busy'; }
+    else if (S.lastSync) { msg = 'Sincronizado ' + hhmm(S.lastSync); cls = 'ok'; }
+    else { msg = 'Conectando…'; cls = 'busy'; }
     el.textContent = msg;
+    el.title = S.fileId ? `${S.cfg.folderName} / ${S.cfg.fileName}` : '';
     el.className = 'status' + (msg ? ' show' : '') + (cls ? ' ' + cls : '');
   }
-  $('#status').addEventListener('click', () => { if (S.needAuth || S.err) sync(true); });
+  $('#status').addEventListener('click', () => { if (S.unlocked && !S.demo && navigator.onLine) sync(true); });
 
   /* ================= huella (WebAuthn) =================
      Es un bloqueo local: comprueba que quien abre la app es el dueño del dispositivo.
@@ -257,7 +264,7 @@
       const fp = Core.fingerprint(S.base);
       if (fp !== S.lastFp || n) { S.lastFp = fp; recompute(); render(); }
       cacheBase();
-      S.needAuth = false; S.err = null;
+      S.needAuth = false; S.err = null; S.lastSync = Date.now(); LS.set('lastSync', S.lastSync);
       if (n) toast('Sincronizado ✓');
       if (S.cfg.legacySheetId) await offerLegacyImport(interactive);
     } catch (e) {
@@ -601,6 +608,14 @@
     f.clientId.value = c.clientId || ''; f.lockMin.value = c.lockMin || 5; f.offline.checked = c.offline !== false;
     f.folderName.value = c.folderName; f.fileName.value = c.fileName; f.importUrl.value = '';
     $('#acct').textContent = LS.get('email', '') ? 'Cuenta: ' + LS.get('email', '') : '';
+    const fid = S.fileId || LS.get('fileId', null);
+    $('#where').classList.toggle('hidden', !fid);
+    if (fid) {
+      $('#sheetLink').href = 'https://docs.google.com/spreadsheets/d/' + fid + '/edit';
+      $('#sheetLink').textContent = `${c.folderName} / ${c.fileName} ↗`;
+      const ls = S.lastSync || LS.get('lastSync', 0);
+      $('#lastSync').textContent = ls ? 'Última sincronización: ' + new Date(ls).toLocaleString('es-ES') : 'Aún sin sincronizar';
+    }
     $('#btnReFinger').classList.toggle('hidden', !S.unlocked || S.demo);
     $('#btnLogout').classList.toggle('hidden', !LS.get('email', '') && !LS.get('tok', null));
     $('#importRow').classList.toggle('hidden', !S.unlocked || S.demo);
