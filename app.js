@@ -7,29 +7,61 @@
     set: (k, v) => { try { localStorage.setItem('claves.' + k, JSON.stringify(v)); } catch {} },
     del: k => { try { localStorage.removeItem('claves.' + k); } catch {} },
   };
-  const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
-  const API = 'https://sheets.googleapis.com/v4/spreadsheets/';
+  const SCOPES = [
+    'https://www.googleapis.com/auth/spreadsheets',          // leer/escribir la hoja
+    'https://www.googleapis.com/auth/drive.file',            // crear la carpeta y la hoja
+    'https://www.googleapis.com/auth/drive.metadata.readonly', // encontrarlas por nombre
+  ];
+  const SCOPE_STR = SCOPES.join(' ');
+  const SHEETS = 'https://sheets.googleapis.com/v4/spreadsheets/';
+  const DRIVE = 'https://www.googleapis.com/drive/v3/';
+  const FOLDER_MIME = 'application/vnd.google-apps.folder';
+  const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
   const DEFAULT_HEADER = ['TIPO', 'LINEAS', 'DESCRIPCIÓN'];
   const CID_RE = /^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
+  const DEF_CFG = { clientId: '', folderName: 'Datos app Cuentame', fileName: 'cuentame', lockMin: 5, offline: true };
+  const POLL_MS = 25000;
 
+  // configuración (migra la de versiones anteriores, que guardaban sheetId)
+  function loadCfg() {
+    const c = LS.get('cfg', null);
+    if (!c) return null;
+    if (c.sheetId) { c.legacySheetId = c.sheetId; delete c.sheetId; delete c.tab; }
+    return Object.assign({}, DEF_CFG, c);
+  }
   const S = {
-    cfg: LS.get('cfg', null), header: null, groups: [], snapshot: '',
+    cfg: loadCfg(), header: null, groups: [], base: [], lastFp: '',
+    queue: LS.get('queue', []), fileId: LS.get('fileId', null),
     tipo: null, q: '', unlocked: false, demo: false, token: null, tokenExp: 0,
-    saving: false, pending: false, fails: 0, lastAct: Date.now(), hiddenAt: 0,
+    syncing: false, needAuth: false, err: null, fails: 0, lastAct: Date.now(), hiddenAt: 0,
   };
+  const saveCfg = () => LS.set('cfg', S.cfg);
 
   /* ================= utilidades ================= */
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   let toastT;
-  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1600); }
-  function status(msg, warn) { const s = $('#status'); s.textContent = msg || ''; s.classList.toggle('show', !!msg); s.classList.toggle('warn', !!warn); }
+  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1800); }
   function show(id) { for (const s of ['lock', 'setup', 'app']) $('#' + s).classList.toggle('hidden', s !== id); }
   const lockMsg = m => ($('#lockMsg').textContent = m);
   const firstUrl = t => (String(t).match(/https?:\/\/[^\s)]+/) || [])[0];
   const sheetIdOf = v => ((String(v).match(/\/d\/([a-zA-Z0-9_-]{20,})/) || [])[1]) || String(v).trim();
-  const quoteTab = t => `'${t.replace(/'/g, "''")}'!`;
-  const readRange = () => (S.cfg.tab ? quoteTab(S.cfg.tab) : '') + 'A:C';
-  const writeRange = n => (S.cfg.tab ? quoteTab(S.cfg.tab) : '') + `A1:C${n}`;
+  const qEsc = s => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+  /* Indicador de sincronización (abajo a la izquierda) */
+  function updateStatus() {
+    const el = $('#status'); let msg = '', cls = '';
+    const n = S.queue.length;
+    if (S.demo) msg = '';
+    else if (!navigator.onLine) { msg = 'Sin conexión' + (n ? ` · ${plural(n, 'cambio')} pendiente${n === 1 ? '' : 's'}` : ' · usando copia local'); cls = 'off'; }
+    else if (S.needAuth) { msg = 'Toca para reconectar con Google'; cls = 'warn'; }
+    else if (S.err) { msg = '⚠ ' + S.err + ' · reintentar'; cls = 'warn'; }
+    else if (S.syncing) msg = 'Sincronizando…';
+    else if (n) msg = `${plural(n, 'cambio')} pendiente${n === 1 ? '' : 's'}`;
+    el.textContent = msg;
+    el.className = 'status' + (msg ? ' show' : '') + (cls ? ' ' + cls : '');
+  }
+  $('#status').addEventListener('click', () => { if (S.needAuth || S.err) sync(true); });
 
   /* ================= huella (WebAuthn) =================
      Es un bloqueo local: comprueba que quien abre la app es el dueño del dispositivo.
@@ -60,98 +92,201 @@
     if (!(flags & 0x04)) throw new Error('el dispositivo no verificó la huella');
   }
 
-  /* ================= Google OAuth + Sheets ================= */
+  /* ================= Google OAuth =================
+     - El token (1 h) se guarda en localStorage: al reabrir la app dentro de esa hora no se pide nada.
+     - El correo de la cuenta se recuerda y se pasa como login_hint: Google no vuelve a preguntar la cuenta.
+     - Sin servidor no hay refresh token: al caducar, se renueva al desbloquear o con un toque. */
   function gisReady() {
     return new Promise((res, rej) => {
       const t0 = Date.now();
       (function wait() {
         if (window.google && google.accounts && google.accounts.oauth2) return res();
-        if (Date.now() - t0 > 12000) return rej(new Error('No se pudo cargar Google (¿sin conexión?)'));
+        if (Date.now() - t0 > 12000) return rej(Object.assign(new Error('No se pudo cargar Google (¿sin conexión?)'), { offline: !navigator.onLine }));
         setTimeout(wait, 120);
       })();
     });
   }
-  async function getToken() {
-    if (!S.token) {
-      try { const t = JSON.parse(sessionStorage.getItem('claves.tok') || 'null'); if (t && t.exp > Date.now() + 60000) { S.token = t.t; S.tokenExp = t.exp; } } catch {}
-    }
+  function loadTok() {
+    const t = LS.get('tok', null);
+    if (t && t.scope === SCOPE_STR && t.exp > Date.now() + 60000) { S.token = t.t; S.tokenExp = t.exp; }
+  }
+  async function getToken(interactive) {
+    if (!S.token) loadTok();
     if (S.token && S.tokenExp > Date.now() + 60000) return S.token;
+    S.token = null;
+    if (!interactive) throw Object.assign(new Error('Hay que reconectar con Google'), { needAuth: true });
     await gisReady();
-    return new Promise((res, rej) => {
+    const email = LS.get('email', '');
+    const tok = await new Promise((res, rej) => {
       const client = google.accounts.oauth2.initTokenClient({
-        client_id: S.cfg.clientId, scope: SCOPE,
+        client_id: S.cfg.clientId, scope: SCOPE_STR, include_granted_scopes: true,
+        ...(email ? { login_hint: email } : {}),
         callback: r => {
           if (r.error) return rej(new Error(r.error === 'invalid_client' ? 'Client ID no válido: revísalo en Configuración' : (r.error_description || r.error)));
+          if (google.accounts.oauth2.hasGrantedAllScopes && !google.accounts.oauth2.hasGrantedAllScopes(r, ...SCOPES))
+            return rej(new Error('Acepta todos los permisos que pide Google (Drive y Hojas de cálculo)'));
           S.token = r.access_token; S.tokenExp = Date.now() + (Number(r.expires_in) - 30) * 1000;
-          try { sessionStorage.setItem('claves.tok', JSON.stringify({ t: S.token, exp: S.tokenExp })); } catch {}
-          LS.set('consented', true);
+          LS.set('tok', { t: S.token, exp: S.tokenExp, scope: SCOPE_STR });
+          LS.set('scopes', SCOPE_STR);
           res(S.token);
         },
         error_callback: e => rej(Object.assign(new Error(
           e.type === 'popup_closed' ? 'Has cerrado la ventana de Google' :
           e.type === 'popup_failed_to_open' ? 'El navegador bloqueó la ventana de Google' : (e.message || e.type)), { popup: true })),
       });
-      client.requestAccessToken({ prompt: LS.get('consented', false) ? '' : 'consent' });
+      client.requestAccessToken({ prompt: LS.get('scopes', '') === SCOPE_STR ? '' : 'consent', ...(email ? { login_hint: email } : {}) });
     });
-  }
-  async function api(method, path, body, retry = true) {
-    const tok = await getToken();
-    const r = await fetch(API + path, {
-      method, headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (r.status === 401 && retry) { S.token = null; sessionStorage.removeItem('claves.tok'); return api(method, path, body, false); }
-    if (!r.ok) {
-      let m = r.status + ''; try { m = (await r.json()).error.message; } catch {}
-      throw new Error(m);
+    if (!email) {   // recordar la cuenta para la próxima vez
+      try {
+        const r = await fetch(DRIVE + 'about?fields=user(emailAddress)', { headers: { Authorization: 'Bearer ' + tok } });
+        const j = await r.json(); if (j.user && j.user.emailAddress) LS.set('email', j.user.emailAddress);
+      } catch {}
     }
-    return r.json();
+    return tok;
   }
-  const fetchValues = async () =>
-    (await api('GET', `${S.cfg.sheetId}/values/${encodeURIComponent(readRange())}?valueRenderOption=FORMATTED_VALUE`)).values || [];
-
-  function applyValues(values) {
-    const p = Core.parse(values);
-    S.header = p.header; S.groups = p.groups;
-    S.groups.forEach(Core.indexGroup);
-    S.snapshot = Core.fingerprint(values);
-    render();
-  }
-  async function load(quiet) {
-    if (!quiet) status('Cargando…');
-    const v = await fetchValues();
-    applyValues(v);
-    status('');
-  }
-
-  async function save() {
-    S.groups.forEach(Core.indexGroup);
-    render();
-    if (S.demo) { toast('Guardado (demo: solo en memoria)'); return; }
-    S.saving = true; status('Guardando…');
+  async function api(url, opt = {}, retry = true) {
+    const tok = await getToken(opt.interactive);
+    let r;
     try {
-      const cur = await fetchValues();
-      if (Core.fingerprint(cur) !== S.snapshot) {
-        const overwrite = confirm('La hoja ha cambiado desde otro dispositivo.\n\nAceptar → sobrescribir con tu versión\nCancelar → descartar tu cambio y recargar');
-        if (!overwrite) { applyValues(cur); S.pending = false; status(''); toast('Recargado desde la hoja'); return; }
-      }
-      if (!S.header) S.header = DEFAULT_HEADER.slice();
-      const out = Core.serialize(S.header, S.groups);
-      const oldN = Core.cleanValues(cur).length;
-      const padded = out.concat(Array.from({ length: Math.max(0, oldN - out.length) }, () => ['', '', '']));
-      const range = writeRange(padded.length);
-      // RAW: nada se interpreta como fórmula (p.ej. "+ perro + simbolo")
-      await api('PUT', `${S.cfg.sheetId}/values/${encodeURIComponent(range)}?valueInputOption=RAW`, { range, majorDimension: 'ROWS', values: padded });
-      S.snapshot = Core.fingerprint(out);
-      S.pending = false; status('');
-      toast('Guardado ✓');
-    } catch (e) {
-      S.pending = true;
-      status('⚠ Sin guardar · toca para reintentar', true);
-      toast('Error al guardar: ' + e.message);
-    } finally { S.saving = false; }
+      r = await fetch(url, {
+        method: opt.method || 'GET',
+        headers: { Authorization: 'Bearer ' + tok, ...(opt.body ? { 'Content-Type': 'application/json' } : {}) },
+        body: opt.body ? JSON.stringify(opt.body) : undefined,
+      });
+    } catch { throw Object.assign(new Error('Sin conexión'), { offline: true }); }
+    if (r.status === 401 && retry) { S.token = null; LS.del('tok'); return api(url, opt, false); }
+    if (!r.ok) {
+      let m = String(r.status); try { m = (await r.json()).error.message; } catch {}
+      throw Object.assign(new Error(m), { status: r.status });
+    }
+    return r.status === 204 ? null : r.json();
   }
-  $('#status').addEventListener('click', () => { if (S.pending) save(); });
+
+  /* ================= Drive: carpeta "Datos app Cuentame" / hoja "cuentame" ================= */
+  async function driveFind(query, interactive) {
+    const u = DRIVE + 'files?' + new URLSearchParams({ q: query, fields: 'files(id,name)', orderBy: 'createdTime', pageSize: '10', spaces: 'drive' });
+    return (await api(u, { interactive })).files || [];
+  }
+  async function ensureFile(interactive) {
+    if (S.fileId) {      // id recordado: sigue valiendo aunque renombres o muevas la hoja
+      try {
+        const f = await api(DRIVE + 'files/' + S.fileId + '?fields=id,trashed', { interactive });
+        if (!f.trashed) return S.fileId;
+      } catch (e) { if (e.offline || e.needAuth || (e.status && e.status !== 404 && e.status !== 403)) throw e; }
+      S.fileId = null; LS.del('fileId');
+    }
+    const { folderName, fileName } = S.cfg;
+    let folder = (await driveFind(`mimeType='${FOLDER_MIME}' and name='${qEsc(folderName)}' and trashed=false`, interactive))[0];
+    if (!folder) folder = await api(DRIVE + 'files?fields=id', { method: 'POST', body: { name: folderName, mimeType: FOLDER_MIME }, interactive });
+    let file = (await driveFind(`mimeType='${SHEET_MIME}' and name='${qEsc(fileName)}' and '${folder.id}' in parents and trashed=false`, interactive))[0];
+    if (!file) {
+      try {
+        file = await api(DRIVE + 'files?fields=id', { method: 'POST', body: { name: fileName, mimeType: SHEET_MIME, parents: [folder.id] }, interactive });
+        await writeValues(file.id, [DEFAULT_HEADER], [], interactive);
+        toast(`Creada la hoja "${fileName}" en "${folderName}"`);
+      } catch (e) {
+        if (e.status === 403 || e.status === 404) throw new Error(`No puedo crear "${fileName}" en "${folderName}". Créala tú en esa carpeta (Nuevo → Hojas de cálculo de Google) y vuelve a entrar.`);
+        throw e;
+      }
+    }
+    S.fileId = file.id; LS.set('fileId', file.id);
+    return S.fileId;
+  }
+
+  /* ================= Sheets: leer / escribir (primera pestaña, columnas A:Z) ================= */
+  async function readValues(id, interactive) {
+    return (await api(SHEETS + id + '/values/' + encodeURIComponent('A:Z') + '?valueRenderOption=FORMATTED_VALUE', { interactive })).values || [];
+  }
+  async function writeValues(id, rows, old, interactive) {
+    const oldClean = Core.cleanValues(old || []);
+    const oldWidth = Math.max(3, ...oldClean.map(r => r.length));
+    const { rows: padded, width } = Core.padRows(rows, oldClean.length, oldWidth);
+    const range = `A1:${Core.colName(width)}${padded.length}`;
+    // RAW: nada se interpreta como fórmula (p. ej. "+ perro + simbolo")
+    await api(SHEETS + id + '/values/' + encodeURIComponent(range) + '?valueInputOption=RAW',
+      { method: 'PUT', body: { range, majorDimension: 'ROWS', values: padded }, interactive });
+  }
+
+  /* ================= sincronización =================
+     - base  = última versión conocida de la hoja (lo que hay en Drive)
+     - queue = cambios hechos en la app aún no escritos (persisten aunque cierres la app o no haya red)
+     - vista = base + queue. Al sincronizar se lee la hoja ACTUAL, se reaplican los cambios encima
+       (así se respetan las ediciones hechas a mano en la hoja) y se escribe solo si hay diferencias. */
+  function recompute() {
+    const p = Core.parse(S.base);
+    S.header = p.header;
+    S.groups = Core.applyOps(p.groups, S.queue);
+    S.groups.forEach(Core.indexGroup);
+  }
+  function cacheBase() {
+    if (S.cfg.offline && !S.demo) LS.set('cache', { values: S.base, at: Date.now(), fileId: S.fileId });
+    else LS.del('cache');
+  }
+  function enqueue(op) {
+    S.queue.push(op);
+    if (!S.demo) LS.set('queue', S.queue);
+    recompute(); render(); updateStatus();
+    sync(true);
+  }
+
+  let syncP = null, again = false, retryT = null;
+  function sync(interactive) {
+    if (syncP) { again = true; return syncP; }
+    syncP = doSync(interactive).finally(() => { syncP = null; if (again) { again = false; sync(false); } });
+    return syncP;
+  }
+  async function doSync(interactive) {
+    if (!S.unlocked) return;
+    if (S.demo) {                                           // demo: todo en memoria
+      if (S.queue.length) { const p = Core.parse(S.base); S.base = Core.serialize(p.header, Core.applyOps(p.groups, S.queue)); S.queue = []; recompute(); render(); toast('Guardado (demo: solo en memoria)'); }
+      return;
+    }
+    if (!navigator.onLine) return updateStatus();
+    S.syncing = true; updateStatus();
+    try {
+      await ensureFile(interactive);
+      const fresh = await readValues(S.fileId, interactive);
+      const n = S.queue.length;
+      if (n) {
+        const p = Core.parse(fresh);
+        const out = Core.serialize(p.header || DEFAULT_HEADER.slice(), Core.applyOps(p.groups, S.queue.slice(0, n)));
+        if (Core.fingerprint(out) !== Core.fingerprint(fresh)) await writeValues(S.fileId, out, fresh, interactive);
+        S.base = out;
+        S.queue.splice(0, n); LS.set('queue', S.queue);
+      } else S.base = fresh;
+      const fp = Core.fingerprint(S.base);
+      if (fp !== S.lastFp || n) { S.lastFp = fp; recompute(); render(); }
+      cacheBase();
+      S.needAuth = false; S.err = null;
+      if (n) toast('Sincronizado ✓');
+      if (S.cfg.legacySheetId) await offerLegacyImport(interactive);
+    } catch (e) {
+      if (e.needAuth) S.needAuth = true;
+      else if (e.offline) { /* se reintenta al volver la conexión */ }
+      else { S.err = e.message.length > 80 ? 'Error al sincronizar' : e.message; clearTimeout(retryT); retryT = setTimeout(() => sync(false), 30000); }
+      if (e.message && !e.offline && !e.needAuth) toast(e.message);
+    } finally { S.syncing = false; updateStatus(); }
+  }
+
+  /* importar datos de otra hoja (la de versiones anteriores o una URL de Configuración) */
+  async function importFrom(srcId, interactive, ask) {
+    const src = await readValues(srcId, interactive);
+    const rows = Core.cleanValues(src).length;
+    if (!rows) { toast('La hoja de origen está vacía'); return false; }
+    if (!confirm(ask.replace('{n}', rows))) return false;
+    const cur = await readValues(S.fileId, interactive);
+    await writeValues(S.fileId, src, cur, interactive);
+    S.base = src; S.lastFp = Core.fingerprint(src); S.queue = []; LS.set('queue', []);
+    recompute(); render(); cacheBase(); toast('Datos importados ✓');
+    return true;
+  }
+  async function offerLegacyImport(interactive) {
+    const legacy = S.cfg.legacySheetId;
+    delete S.cfg.legacySheetId; saveCfg();
+    if (legacy === S.fileId || Core.parse(S.base).groups.length) return;
+    try { await importFrom(legacy, interactive, `"${S.cfg.fileName}" está vacía. ¿Copio en ella las {n} filas de la hoja que usabas antes?`); }
+    catch (e) { toast('No se pudo importar: ' + e.message); }
+  }
 
   /* ================= render ================= */
   const ICO_COPY = '<svg viewBox="0 0 24 24" class="ico cp"><rect x="9" y="9" width="11" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5 15V6a2 2 0 0 1 2-2h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
@@ -253,7 +388,7 @@
 
   /* ================= editor ================= */
   const dlg = $('#editor');
-  let edGroup = null, edLines = [];
+  let edGroup = null, edBefore = null, edLines = [];
   function autosize(ta) { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; }
   function renderEd() {
     $('#edLines').innerHTML = edLines.map((l, i) => `
@@ -279,9 +414,10 @@
   });
   function openEditor(g) {
     edGroup = g || null;
+    edBefore = g ? Core.snap(g) : null;
     $('#edTitle').textContent = g ? 'Editar grupo' : 'Nuevo grupo';
     $('#edTipo').value = g ? g.tipo : (S.tipo || '');
-    edLines = g ? g.lines.map(l => ({ code: l.code, text: l.text })) : [{ code: '', text: '' }, { code: '', text: '' }, { code: '', text: '' }];
+    edLines = g ? g.lines.map(l => ({ code: l.code, text: l.text, extra: (l.extra || []).slice() })) : [{ code: '', text: '' }, { code: '', text: '' }, { code: '', text: '' }];
     $('#edDelete').classList.toggle('hidden', !g);
     $('#gen').classList.add('hidden');
     renderEd();
@@ -292,8 +428,7 @@
   $('#edCancel').addEventListener('click', () => dlg.close());
   $('#edDelete').addEventListener('click', () => {
     if (!edGroup || !confirm(`¿Eliminar "${edGroup.lines[0].text}"?`)) return;
-    S.groups.splice(S.groups.indexOf(edGroup), 1);
-    dlg.close(); save();
+    dlg.close(); enqueue({ t: 'delete', before: edBefore });
   });
   $('#edForm').addEventListener('submit', e => {
     e.preventDefault();
@@ -303,16 +438,9 @@
     while (lines.length && !lines[0].text.trim()) lines.shift();
     if (!tipo) return $('#edTipo').focus();
     if (!lines.length) { toast('Escribe al menos el título'); return; }
-    if (edGroup) {
-      const g = edGroup;
-      const changedStructure = JSON.stringify(g.lines.map(l => l.code)) !== JSON.stringify(lines.map(l => l.code));
-      g.lines = lines;
-      if (changedStructure) Core.recode(g);
-      if (g.tipo !== tipo) { S.groups.splice(S.groups.indexOf(g), 1); g.tipo = tipo; Core.insertGroup(S.groups, g); }
-    } else {
-      Core.insertGroup(S.groups, Core.newGroup(tipo, lines.map(l => l.text)));
-    }
-    dlg.close(); save();
+    const restructured = !!edGroup && JSON.stringify(edGroup.lines.map(l => l.code)) !== JSON.stringify(lines.map(l => l.code));
+    dlg.close();
+    enqueue({ t: 'upsert', before: edBefore, after: { tipo, lines }, restructured });
   });
 
   /* ================= generador de contraseñas ================= */
@@ -366,15 +494,13 @@
     if (!to || to === tipoCur) return tDlg.close();
     const merge = S.groups.some(g => g.tipo === to);
     if (merge && !confirm(`"${to}" ya existe. ¿Juntar los grupos de "${tipoCur}" con "${to}"?`)) return;
-    Core.renameTipo(S.groups, tipoCur, to);
     if (S.tipo === tipoCur) S.tipo = to;
-    tDlg.close(); save();
+    tDlg.close(); enqueue({ t: 'renameTipo', from: tipoCur, to });
   });
   $('#tipoDel').addEventListener('click', () => {
     const n = S.groups.filter(g => g.tipo === tipoCur).length;
     if (!confirm(`¿Eliminar el tipo "${tipoCur}" y sus ${n} grupo${n === 1 ? '' : 's'}?\n\nSe borrarán de la hoja. (Drive guarda el historial de versiones por si acaso.)`)) return;
-    Core.deleteTipo(S.groups, tipoCur);
-    tDlg.close(); save();
+    tDlg.close(); enqueue({ t: 'deleteTipo', tipo: tipoCur });
   });
 
   /* ================= bloqueo / arranque ================= */
@@ -387,7 +513,7 @@
     else { $('#btnUnlockTxt').textContent = 'Entrar'; lockMsg('Este dispositivo no ofrece huella; se usará solo tu cuenta de Google.'); }
   }
   async function unlock() {
-    if (!S.cfg) return openSetup();
+    if (!S.cfg || !S.cfg.clientId) return openSetup();
     try {
       if (LS.get('cred')) await bioVerify();
       else if (await bioAvailable()) { await bioRegister(); toast('Huella activada'); }
@@ -400,23 +526,38 @@
     S.unlocked = true;
     await connect();
   }
+  function enterApp() {
+    S.lastFp = Core.fingerprint(S.base);
+    recompute(); show('app'); render(); updateStatus();
+    S.lastAct = Date.now();
+  }
   async function connect() {
+    $('#btnGoogle').classList.add('hidden');
+    const cache = S.cfg.offline ? LS.get('cache', null) : null;
+    S.base = cache && cache.fileId === S.fileId ? cache.values : [];
+    const hasLocal = !!(cache || S.queue.length);
+    if (!navigator.onLine) {
+      if (!hasLocal) { S.unlocked = false; lockMsg('Sin conexión y sin copia en este dispositivo. Conéctate para cargar los datos.'); return; }
+      enterApp(); return;                     // se sincroniza solo cuando vuelva la conexión
+    }
     lockMsg('Conectando con Google…');
-    try {
-      await getToken();
-      await load();
-      show('app'); S.lastAct = Date.now();
-    } catch (e) {
+    try { await getToken(true); }
+    catch (e) {
+      if (hasLocal) { S.needAuth = true; enterApp(); return; }   // mostrar la copia local; reconectar con un toque
       lockMsg(e.message);
       if (e.popup) $('#btnGoogle').classList.remove('hidden');   // necesita un toque directo del usuario
+      return;
     }
+    enterApp();
+    await sync(true);
   }
   function lock() {
     S.unlocked = false; S.demo = false;
-    S.groups = []; S.header = null; S.snapshot = '';
+    S.groups = []; S.base = []; S.header = null;     // la copia local (si está activada) sigue en el dispositivo
     $('#list').innerHTML = ''; $('#chips').innerHTML = ''; $('#q').value = ''; S.q = '';
     if (dlg.open) dlg.close();
     if ($('#tipoDlg').open) $('#tipoDlg').close();
+    updateStatus();
     setupLock();
   }
 
@@ -424,11 +565,11 @@
   $('#btnGoogle').addEventListener('click', () => { if (S.unlocked) connect(); });
   $('#btnReset').addEventListener('click', async () => {
     if (!confirm('Se borrará la huella guardada en este dispositivo y tendrás que volver a entrar en Google. ¿Seguir?')) return;
-    LS.del('cred'); LS.del('consented'); S.token = null; sessionStorage.removeItem('claves.tok'); S.fails = 0;
+    LS.del('cred'); LS.del('scopes'); LS.del('tok'); S.token = null; S.fails = 0;
     await setupLock();
   });
   $('#btnLock').addEventListener('click', lock);
-  $('#btnSync').addEventListener('click', () => load().then(() => toast('Actualizado')).catch(e => toast(e.message)));
+  $('#btnSync').addEventListener('click', () => { if (!navigator.onLine) return toast('Sin conexión'); sync(true).then(() => { if (!S.err && !S.needAuth) toast('Actualizado'); }); });
   $('#btnPrivacy').addEventListener('click', () => {
     const on = document.body.classList.toggle('private');
     $('#btnPrivacy').classList.toggle('on', on); LS.set('private', on);
@@ -438,44 +579,68 @@
   // bloqueo por inactividad y al salir de la app
   ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach(ev => addEventListener(ev, () => (S.lastAct = Date.now()), { passive: true }));
   setInterval(() => {
-    if (S.unlocked && !S.saving && Date.now() - S.lastAct > (S.cfg?.lockMin || 5) * 60000) lock();
+    if (S.unlocked && !S.syncing && Date.now() - S.lastAct > (S.cfg?.lockMin || 5) * 60000) lock();
   }, 10000);
+  // traer cambios hechos en la hoja o en otros dispositivos
+  setInterval(() => {
+    if (S.unlocked && !S.demo && !document.hidden && navigator.onLine && !dlg.open && !$('#tipoDlg').open) sync(false);
+  }, POLL_MS);
+  addEventListener('online', () => { updateStatus(); if (S.unlocked) sync(false); });
+  addEventListener('offline', updateStatus);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { S.hiddenAt = Date.now(); return; }
     if (!S.unlocked) return;
-    if (Date.now() - S.hiddenAt > 60000 && !S.saving) return lock();
-    if (!S.demo && !S.saving && !S.pending && !dlg.open) load(true).catch(() => {});   // coger cambios de otros dispositivos
+    if (Date.now() - S.hiddenAt > 60000 && !S.syncing) return lock();
+    if (!S.demo && !dlg.open) sync(false);
   });
 
   /* ================= configuración ================= */
   function openSetup() {
     const f = $('#setupForm');
-    const c = S.cfg || {};
-    f.sheet.value = c.sheetId || ''; f.tab.value = c.tab || ''; f.clientId.value = c.clientId || ''; f.lockMin.value = c.lockMin || 5;
+    const c = S.cfg || DEF_CFG;
+    f.clientId.value = c.clientId || ''; f.lockMin.value = c.lockMin || 5; f.offline.checked = c.offline !== false;
+    f.folderName.value = c.folderName; f.fileName.value = c.fileName; f.importUrl.value = '';
+    $('#acct').textContent = LS.get('email', '') ? 'Cuenta: ' + LS.get('email', '') : '';
     $('#btnReFinger').classList.toggle('hidden', !S.unlocked || S.demo);
-    $('#btnLogout').classList.toggle('hidden', !S.cfg);
+    $('#btnLogout').classList.toggle('hidden', !LS.get('email', '') && !LS.get('tok', null));
+    $('#importRow').classList.toggle('hidden', !S.unlocked || S.demo);
     show('setup');
   }
   $('#btnSettings').addEventListener('click', openSetup);
   $('#btnCfg').addEventListener('click', openSetup);
   $('#btnSetupCancel').addEventListener('click', () => (S.unlocked ? show('app') : setupLock()));
-  $('#setupForm').addEventListener('submit', e => {
+  $('#setupForm').addEventListener('submit', async e => {
     e.preventDefault();
     const f = e.target;
     const clientId = f.clientId.value.replace(/\s+/g, '');
     if (/^GOCSPX-/i.test(clientId)) { toast('Eso es el «secreto del cliente». Pega el ID de cliente'); return f.clientId.focus(); }
     if (!CID_RE.test(clientId)) { toast('El Client ID debe acabar en .apps.googleusercontent.com'); return f.clientId.focus(); }
-    S.cfg = { sheetId: sheetIdOf(f.sheet.value), tab: f.tab.value.trim(), clientId, lockMin: Math.max(1, +f.lockMin.value || 5) };
-    LS.set('cfg', S.cfg);
+    const prev = S.cfg || {};
+    const next = Object.assign({}, DEF_CFG, prev, {
+      clientId, lockMin: Math.max(1, +f.lockMin.value || 5), offline: f.offline.checked,
+      folderName: f.folderName.value.trim() || DEF_CFG.folderName, fileName: f.fileName.value.trim() || DEF_CFG.fileName,
+    });
+    if (next.folderName !== prev.folderName || next.fileName !== prev.fileName) { S.fileId = null; LS.del('fileId'); LS.del('cache'); }
+    if (next.clientId !== prev.clientId) { S.token = null; LS.del('tok'); LS.del('scopes'); }
+    S.cfg = next; saveCfg();
+    if (!S.cfg.offline) LS.del('cache');
     toast('Configuración guardada');
-    if (S.unlocked && !S.demo) { show('app'); load().catch(err => toast(err.message)); } else lock();
+    const importId = f.importUrl.value.trim() ? sheetIdOf(f.importUrl.value) : '';
+    if (S.unlocked && !S.demo) {
+      show('app');
+      await sync(true);
+      if (importId && S.fileId) {
+        try { await importFrom(importId, true, `¿Copiar las {n} filas de esa hoja en "${S.cfg.fileName}"? Se sustituirá su contenido actual (Drive guarda el historial de versiones).`); }
+        catch (err) { toast('No se pudo importar: ' + err.message); }
+      }
+    } else lock();
   });
   // Enlace de configuración: lleva la config en el #fragmento (no viaja al servidor)
   $('#btnShareCfg').addEventListener('click', e => {
     const f = $('#setupForm');
-    const c = { s: sheetIdOf(f.sheet.value), t: f.tab.value.trim(), c: f.clientId.value.replace(/\s+/g, '') };
-    if (!c.s || !CID_RE.test(c.c)) return toast('Rellena antes la hoja y el Client ID');
-    const url = location.origin + location.pathname + '#cfg=' + encodeURIComponent(btoa(JSON.stringify(c)));
+    const c = { c: f.clientId.value.replace(/\s+/g, ''), f: f.folderName.value.trim(), n: f.fileName.value.trim() };
+    if (!CID_RE.test(c.c)) return toast('Rellena antes el Client ID');
+    const url = location.origin + location.pathname + '#cfg=' + encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(c)))));
     copy(url, e.currentTarget);
     toast('Enlace copiado: ábrelo en el otro dispositivo');
   });
@@ -483,10 +648,10 @@
     const m = location.hash.match(/#cfg=([^&]+)/);
     if (!m) return;
     try {
-      const c = JSON.parse(atob(decodeURIComponent(m[1])));
-      if (c.s && CID_RE.test(c.c)) {
-        S.cfg = { sheetId: c.s, tab: c.t || '', clientId: c.c, lockMin: (S.cfg && S.cfg.lockMin) || 5 };
-        LS.set('cfg', S.cfg);
+      const c = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1])))));
+      if (CID_RE.test(c.c)) {
+        S.cfg = Object.assign({}, DEF_CFG, S.cfg || {}, { clientId: c.c }, c.f ? { folderName: c.f } : {}, c.n ? { fileName: c.n } : {});
+        saveCfg();
         setTimeout(() => toast('Configuración importada'), 300);
       }
     } catch {}
@@ -498,7 +663,7 @@
   });
   $('#btnLogout').addEventListener('click', () => {
     try { if (S.token && window.google) google.accounts.oauth2.revoke(S.token, () => {}); } catch {}
-    S.token = null; sessionStorage.removeItem('claves.tok'); LS.del('consented');
+    S.token = null; LS.del('tok'); LS.del('scopes'); LS.del('email');
     toast('Sesión de Google cerrada'); lock();
   });
 
@@ -514,8 +679,8 @@
     ['WEB', 'NEXTDNS-L0', 'NextDNS (bloqueo de webs)'], ['WEB', 'NEXTDNS-L1', 'usuario'], ['WEB', 'NEXTDNS-L2', 'https://my.nextdns.io'], ['WEB', 'NEXTDNS-L3', ''],
   ];
   function startDemo() {
-    S.demo = true; S.unlocked = true;
-    applyValues(DEMO); show('app'); toast('Modo demo: datos inventados');
+    S.demo = true; S.unlocked = true; S.queue = [];
+    S.base = DEMO; enterApp(); toast('Modo demo: datos inventados');
   }
   $('#btnDemo').addEventListener('click', startDemo);
 
@@ -523,6 +688,6 @@
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   importCfgFromHash();
   if (/[?&]demo\b/.test(location.search)) startDemo();
-  else if (!S.cfg) openSetup();
+  else if (!S.cfg || !S.cfg.clientId) openSetup();
   else setupLock();
 })();

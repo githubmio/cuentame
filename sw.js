@@ -1,5 +1,5 @@
 // Service worker: cachea solo la app (nunca los datos de la hoja)
-const C = 'claves-v1';
+const C = 'claves-v2';
 const FILES = ['./', './index.html', './styles.css', './core.js', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(

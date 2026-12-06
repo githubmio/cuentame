@@ -143,3 +143,7 @@ dialog::backdrop{background:rgba(5,7,20,.6);backdrop-filter:blur(3px)}
 .tipo-btn:hover{opacity:1;background:var(--card2);color:var(--tx)}
 #tipoDlg{width:min(440px,94vw);height:auto}
 @media (max-width:640px){ #tipoDlg{height:auto;max-height:90dvh;border-radius:22px;margin:auto} }
+
+.status.off{color:var(--mut);border-style:dashed}
+label.check{flex-direction:row;align-items:center;gap:8px;color:var(--tx);font-size:13.5px}
+label.check input{width:auto;accent-color:var(--acc)}

@@ -26,9 +26,19 @@
     return m && m[1] ? m[1].trim() : c;
   }
 
-  /* ---------- parseo ---------- */
+  /* ---------- parseo ----------
+     Tolerante a ediciones hechas a mano en la hoja:
+     - celdas vacías / con espacios, filas en blanco repetidas, TIPO vacío (hereda el del grupo)
+     - LINEAS vacío (grupo escrito a mano sin códigos)
+     - columnas D, E… (notas propias): se conservan intactas al guardar */
+  const MAXCOL = 26;                                   // A..Z
   function cleanValues(values) {
-    const rows = (values || []).map(r => [0, 1, 2].map(i => (r && r[i] != null ? String(r[i]) : '')));
+    const rows = (values || []).map(r => {
+      const row = [];
+      for (let i = 0; i < Math.max(3, Math.min((r || []).length, MAXCOL)); i++) row.push(r && r[i] != null ? String(r[i]) : '');
+      while (row.length > 3 && !row[row.length - 1].trim()) row.pop();
+      return row;
+    });
     while (rows.length && rows[rows.length - 1].every(c => !c.trim())) rows.pop();
     return rows;
   }
@@ -40,31 +50,34 @@
 
     const groups = [];
     let cur = null, prevBlank = false;
-    for (const [tipoRaw, code, text] of rows) {
+    for (const row of rows) {
+      const [tipoRaw, code, text] = row, extra = row.slice(3);
       const tipo = tipoRaw.trim();
       const isBlank = !text.trim();
-      if (!tipo && !code.trim() && isBlank) {           // fila totalmente vacía
-        if (cur) cur.lines.push({ code: '', text: '' });
+      if (!tipo && !code.trim() && isBlank && !extra.some(c => c.trim())) {   // fila totalmente vacía
+        if (cur) cur.lines.push({ code: '', text: '', extra: [] });
         prevBlank = true;
         continue;
       }
       const k = keyOf(code);
       const startNew = !cur
         || (tipo && tipo !== cur.tipo)
-        || (prevBlank && !isBlank && k !== cur.key);
+        || (prevBlank && !isBlank && (k !== cur.key || !k));
       if (startNew) {
-        cur = { id: uid(), tipo: tipo || (cur ? cur.tipo : 'SIN TIPO'), key: k, lines: [], tailCode: '' };
+        cur = { id: uid(), tipo: tipo || (cur ? cur.tipo : 'SIN TIPO'), key: k, lines: [], tailCode: '', tailExtra: [] };
         groups.push(cur);
       }
-      cur.lines.push({ code: code, text: text });
+      cur.lines.push({ code: code.trim(), text: text, extra });
       prevBlank = isBlank;
     }
-    // quitar las líneas vacías finales (son el separador) y recordar su código
     for (const g of groups) {
+      // las líneas vacías finales son el separador: se quitan y se recuerda su código
       while (g.lines.length && !g.lines[g.lines.length - 1].text.trim()) {
         const l = g.lines.pop();
         if (l.code) g.tailCode = l.code;
+        if (l.extra && l.extra.length) g.tailExtra = l.extra;
       }
+      if (!g.key) g.key = keyFromName(g.lines[0] && g.lines[0].text, g.tipo);
     }
     return { header, groups: groups.filter(g => g.lines.length) };
   }
@@ -115,14 +128,58 @@
   /* ---------- serializar a filas ---------- */
   function serialize(header, groups) {
     const out = [];
-    if (header) out.push(header.slice(0, 3));
+    if (header) out.push(header.slice());
     for (const g of groups) {
       if (!g.lines.length) continue;
-      g.lines.forEach((l, i) => out.push([g.tipo, l.code || `${g.key}_L${i}`, l.text]));
-      out.push([g.tipo, g.tailCode || `${g.key}_L${g.lines.length}`, '']);
+      g.lines.forEach((l, i) => out.push([g.tipo, l.code || `${g.key}_L${i}`, l.text, ...(l.extra || [])]));
+      out.push([g.tipo, g.tailCode || `${g.key}_L${g.lines.length}`, '', ...(g.tailExtra || [])]);
     }
     return out;
   }
+  /* rellena todas las filas al mismo ancho y añade filas vacías para tapar las sobrantes de la versión anterior */
+  function padRows(rows, minRows, minWidth) {
+    const w = Math.max(3, minWidth || 0, ...rows.map(r => r.length));
+    const out = rows.map(r => r.concat(Array(w - r.length).fill('')));
+    while (out.length < minRows) out.push(Array(w).fill(''));
+    return { rows: out, width: w };
+  }
+  const colName = n => { let s = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s; return s; };
+
+  /* ---------- operaciones (cola de cambios, se reaplican sobre la versión más reciente de la hoja) ----------
+     upsert     {before:{tipo,lines:[texto]}|null, after:{tipo, lines:[{code,text,extra}]}, restructured}
+     delete     {before}
+     renameTipo {from, to}
+     deleteTipo {tipo} */
+  const snap = g => ({ tipo: g.tipo, lines: g.lines.map(l => l.text) });
+  const same = (g, b) => g.tipo === b.tipo && g.lines.length === b.lines.length && g.lines.every((l, i) => l.text === b.lines[i]);
+  function findGroup(groups, b) {
+    if (!b) return -1;
+    let i = groups.findIndex(g => same(g, b));                                            // idéntico
+    if (i < 0) i = groups.findIndex(g => g.tipo === b.tipo && g.lines[0] && g.lines[0].text === b.lines[0]);   // mismo título
+    if (i < 0) i = groups.findIndex(g => g.lines[0] && g.lines[0].text === b.lines[0]);   // título, otro tipo
+    return i;
+  }
+  function applyOp(groups, op) {
+    if (op.t === 'upsert') {
+      const i = findGroup(groups, op.before);
+      const lines = op.after.lines.map(l => ({ code: l.code || '', text: l.text, extra: (l.extra || []).slice() }));
+      if (i < 0) {                                    // nuevo (o el original ya no existe: no se pierde nada)
+        const g = newGroup(op.after.tipo, lines.map(l => l.text));
+        g.lines.forEach((l, k) => { l.extra = lines[k].extra; });
+        insertGroup(groups, g);
+        return;
+      }
+      const g = groups[i];
+      g.lines = lines;
+      if (op.restructured || lines.some(l => !l.code)) recode(g);
+      if (g.tipo !== op.after.tipo) { groups.splice(i, 1); g.tipo = op.after.tipo; insertGroup(groups, g); }
+    } else if (op.t === 'delete') {
+      const i = groups.findIndex(g => same(g, op.before));
+      if (i >= 0) groups.splice(i, 1);                // si alguien lo cambió en la hoja, no se borra a ciegas
+    } else if (op.t === 'renameTipo') renameTipo(groups, op.from, op.to);
+    else if (op.t === 'deleteTipo') deleteTipo(groups, op.tipo);
+  }
+  function applyOps(groups, ops) { for (const op of ops || []) applyOp(groups, op); return groups; }
 
   /* ---------- búsqueda difusa ---------- */
   // Damerau-Levenshtein (OSA) con corte temprano
@@ -199,6 +256,7 @@
 
   /* compara dos versiones de la hoja ignorando huecos finales */
   function fingerprint(values) { return JSON.stringify(cleanValues(values).map(r => r.map(c => c.trimEnd()))); }
+  function cloneGroups(gs) { return gs.map(g => ({ ...g, lines: g.lines.map(l => ({ ...l, extra: (l.extra || []).slice() })) })); }
 
   /* ---------- gestión de TIPOS ---------- */
   // Renombrar. Si el nuevo nombre ya existe, se fusionan: los grupos pasan al final de ese TIPO.
@@ -241,7 +299,7 @@
     return { password: out.join(''), bits: Math.round(len * Math.log2(pool.length)) };
   }
 
-  const Core = { renameTipo, deleteTipo, generate, norm, tokens, keyOf, parse, serialize, recode, newGroup, insertGroup, search, indexGroup, osa, tokScore, fingerprint, cleanValues, uid };
+  const Core = { applyOps, applyOp, snap, padRows, colName, cloneGroups, keyFromName, renameTipo, deleteTipo, generate, norm, tokens, keyOf, parse, serialize, recode, newGroup, insertGroup, search, indexGroup, osa, tokScore, fingerprint, cleanValues, uid };
   root.Core = Core;
   if (typeof module !== 'undefined' && module.exports) module.exports = Core;
 })(typeof self !== 'undefined' ? self : globalThis);
