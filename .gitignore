@@ -1,0 +1,13 @@
+# Tus datos NUNCA deben subirse a GitHub (la web es pública).
+*.json
+!manifest.webmanifest
+*.xlsx
+*.xls
+*.ods
+*.csv
+*.tsv
+*.pdf
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
